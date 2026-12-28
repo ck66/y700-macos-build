@@ -1,0 +1,291 @@
+name: y700 data seed
+
+# Generates the macOS Data seed (runtime/data.dbr) of the Lenovo Legion Y700 Gen 2 (TB320FC / asphalt / SM8475)
+# port on a GitHub-hosted macOS runner, with the pinned UniXNU core and UniXNU-asphalt device repositories.
+#
+# The seed is installation state derived from Apple software and holds the initial Data volume; it is never
+# committed. It is uploaded AES-256-CBC encrypted with the repository secret Y700_SEED_PASSPHRASE, expires
+# after one day, and contains no unique_chip_id (that is only needed by the payload step).
+#
+# Inputs of scripts/make-macos-data-seed.py (docs/porting/macos.md step 4):
+#   OS image : the decrypted IPSW member "OS" (141-22233-021.dmg.aea, 10.6 GiB, AEA) attached read-only by hdiutil;
+#              extracted with HTTP range requests from the Apple CDN (scripts/fetch-os-image.py) and decrypted
+#              with /usr/bin/aea, the key fetched by `ipsw fw aea --key` (as scripts/unixnu/ipsw.py does).
+#   --gib    : Data volume size in GiB (3..1024).
+#   options  : --skip-setup, --user-stdin [--auto-login], --keyboard-type, --volume-uuid.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: "Data volume size in GiB (3..1024; RAM bring-up 8-16, 96 GiB unixnu plan ~80)"
+        required: true
+        default: "16"
+      skip_setup:
+        description: "Mark Setup Assistant done (--skip-setup)"
+        type: boolean
+        default: true
+      account:
+        description: "Local administrator short name (--user-stdin; password from the Y700_SEED_PASSWORD secret; empty = no account)"
+        required: false
+        default: "admin"
+      auto_login:
+        description: "Auto-login the account at boot (--auto-login; unattended test seeds only)"
+        type: boolean
+        default: false
+      keyboard_type:
+        description: "Optional --keyboard-type PRODUCT-VENDOR-COUNTRY=TYPE (decimal, e.g. 40 = ANSI)"
+        required: false
+        default: ""
+      volume_uuid:
+        description: "Optional fixed Data volume UUID (--volume-uuid UUID)"
+        required: false
+        default: ""
+      os_profile:
+        description: "OS profile directory under profiles/os"
+        required: true
+        default: "macos-27.3-26C5035r"
+      uni_xnu_ref:
+        description: "ck66/UniXNU commit (pin of UniXNU-asphalt upstream.lock.json)"
+        required: true
+        default: "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
+      device_ref:
+        description: "ck66/UniXNU-asphalt commit"
+        required: true
+        default: "0ecf7e6953a3e8e4fe55dcae125c32e22b8d60d0"
+      free_space_gib:
+        description: "Delete the runner's Xcode application and simulator runtimes when free space is below this many GiB (0 = never)"
+        required: true
+        default: "32"
+      runner:
+        description: "Runner label (macos-15 has been observed free; macos-26 queues on this account)"
+        required: true
+        default: "macos-15"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: y700-data-seed
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_IPSW_JOBS: "16"
+  OS_PROFILE: ${{ inputs.os_profile }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  seed:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Check out the workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: workflow
+          persist-credentials: false
+
+      - name: Report the runner
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.memsize hw.ncpu
+          df -h / /System/Volumes/Data "$RUNNER_TEMP"
+          du -sh /Applications/Xcode*.app /Library/Developer/CoreSimulator "$HOME/Library/Caches/Homebrew" 2>/dev/null | sort -h || true
+          python3 --version
+          for t in aea compression_tool hdiutil ditto diskutil python3 brew ipsw openssl; do
+            printf '%-18s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
+
+      - name: Free runner disk when space is short
+        env:
+          FREE_SPACE_GIB: ${{ inputs.free_space_gib }}
+        run: |
+          set -euo pipefail
+          need=$(( FREE_SPACE_GIB ))
+          free=$(df -Pk /System/Volumes/Data | awk 'NR==2 {print int($4/1048576)}')
+          echo "free before: ${free} GiB (threshold ${need} GiB)"
+          if [ "$need" -gt 0 ] && [ "$free" -lt "$need" ]; then
+            # The seed step only needs hdiutil/diskutil/ditto/aea from the Command Line Tools; the Xcode
+            # application, simulator runtimes and Homebrew caches are the largest reclaimable directories.
+            du -sh /Applications/Xcode*.app /Library/Developer/CoreSimulator "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+            sudo rm -rf /Applications/Xcode*.app /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          fi
+          df -h /System/Volumes/Data
+
+      - name: Check out UniXNU core (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU
+          ref: ${{ inputs.uni_xnu_ref }}
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Check out UniXNU-asphalt (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU-asphalt
+          ref: ${{ inputs.device_ref }}
+          path: device
+          persist-credentials: false
+
+      - name: Init the DarwinBoot submodule (packed_ramdisk.py)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 drivers/DarwinBoot || git submodule update --init drivers/DarwinBoot
+          test -f drivers/DarwinBoot/Test/packed_ramdisk.py
+          git -C drivers/DarwinBoot rev-parse HEAD
+
+      - name: Install the ipsw tool (AEA key fetch)
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw
+          command -v ipsw
+
+      - name: Fetch and decrypt the OS system volume image
+        run: |
+          set -euo pipefail
+          python3 workflow/scripts/fetch-os-image.py \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" \
+            --device "$GITHUB_WORKSPACE/device" \
+            --os "$OS_PROFILE" \
+            --jobs "$UNIXNU_IPSW_JOBS" \
+            --delete-aea | tee "$RUNNER_TEMP/os-image.txt"
+          grep -E '^(OSDMG|RUNTIME|CACHE|OS_IMAGE_PIN_MATCH)=' "$RUNNER_TEMP/os-image.txt"
+          df -h /System/Volumes/Data
+
+      - name: Create the Data seed
+        working-directory: UniXNU
+        env:
+          GIB: ${{ inputs.gib }}
+          SKIP_SETUP: ${{ inputs.skip_setup }}
+          ACCOUNT: ${{ inputs.account }}
+          AUTO_LOGIN: ${{ inputs.auto_login }}
+          KEYBOARD_TYPE: ${{ inputs.keyboard_type }}
+          VOLUME_UUID: ${{ inputs.volume_uuid }}
+          SEED_PASSWORD: ${{ secrets.Y700_SEED_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OSDMG=$(grep '^OSDMG=' "$RUNNER_TEMP/os-image.txt" | tail -n 1 | cut -d= -f2-)
+          RUNTIME=$(grep '^RUNTIME=' "$RUNNER_TEMP/os-image.txt" | tail -n 1 | cut -d= -f2-)
+          echo "OS image: $OSDMG"
+          echo "seed: $RUNTIME/data.dbr (gib=$GIB skip_setup=$SKIP_SETUP account=$ACCOUNT auto_login=$AUTO_LOGIN)"
+          test -f "$OSDMG"
+          mkdir -p "$RUNTIME"
+          PY=$(command -v python3)
+          args=(--gib "$GIB")
+          if [ "$SKIP_SETUP" = true ]; then args+=(--skip-setup); fi
+          if [ -n "$KEYBOARD_TYPE" ]; then args+=(--keyboard-type "$KEYBOARD_TYPE"); fi
+          if [ -n "$VOLUME_UUID" ]; then args+=(--volume-uuid "$VOLUME_UUID"); fi
+          if [ -n "$ACCOUNT" ]; then
+            if [ -z "$SEED_PASSWORD" ]; then
+              echo "::error::an account needs the Y700_SEED_PASSWORD repository secret"
+              exit 1
+            fi
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'account.json').write_text(json.dumps({'name': os.environ['ACCOUNT'], 'password': os.environ['SEED_PASSWORD']}))
+          PY
+            chmod 600 "$RUNNER_TEMP/account.json"
+            args+=(--user-stdin)
+            if [ "$AUTO_LOGIN" = true ]; then args+=(--auto-login); fi
+          fi
+          run_seed() {
+            if [ -n "$ACCOUNT" ]; then
+              sudo "$PY" scripts/make-macos-data-seed.py "$OSDMG" "$RUNTIME/data.dbr" "${args[@]}" < "$RUNNER_TEMP/account.json"
+            else
+              sudo "$PY" scripts/make-macos-data-seed.py "$OSDMG" "$RUNTIME/data.dbr" "${args[@]}"
+            fi
+          }
+          if ! run_seed; then
+            echo "::warning::seed creation failed; clearing partial state and retrying once (seed-data-grow is known to flake on hosted runners)"
+            sudo rm -f "$RUNTIME/data.dbr"
+            sudo rm -rf "$RUNTIME"/new-macos-data-* "$RUNTIME"/data-grow-*
+            sleep 10
+            run_seed
+          fi
+          rm -f "$RUNNER_TEMP/account.json"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNTIME"
+          ls -la "$RUNTIME"
+          df -h /System/Volumes/Data
+
+      - name: Validate the seed and record its identity
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          RUNTIME=$(grep '^RUNTIME=' "$RUNNER_TEMP/os-image.txt" | tail -n 1 | cut -d= -f2-)
+          RUNTIME="$RUNTIME" python3 - <<'PY' | tee "$RUNNER_TEMP/seed-metadata.txt"
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          sys.path.insert(0, 'drivers/DarwinBoot/Test')
+          import packed_ramdisk
+          from unixnu.runtime import seed_uuid
+          seed = Path(os.environ['RUNTIME']) / 'data.dbr'
+          info, header = packed_ramdisk.inspect(seed)
+          uuid = seed_uuid(Path('.'), seed)
+          report = dict(seed=str(seed), file_bytes=seed.stat().st_size, gib=info['bytes'] / 1024**3,
+                        logical_bytes=info['bytes'], identity_sha256=info['sha256'],
+                        encoded_sha256=info['encoded_sha256'], data_volume_uuid=uuid, packed=info['packed'])
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Encrypt the seed
+        env:
+          SEED_PASSPHRASE: ${{ secrets.Y700_SEED_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SEED_PASSPHRASE" ]; then
+            echo "::error::set the Y700_SEED_PASSPHRASE repository secret"
+            exit 1
+          fi
+          RUNTIME=$(grep '^RUNTIME=' "$RUNNER_TEMP/os-image.txt" | tail -n 1 | cut -d= -f2-)
+          shasum -a 256 "$RUNTIME/data.dbr" | awk '{print $1}' > "$RUNNER_TEMP/data.dbr.sha256"
+          cat "$RUNNER_TEMP/data.dbr.sha256"
+          openssl enc -aes-256-cbc -md sha256 -salt -pass env:SEED_PASSPHRASE -in "$RUNTIME/data.dbr" -out "$RUNNER_TEMP/data.dbr.enc"
+          shasum -a 256 "$RUNNER_TEMP/data.dbr.enc" | awk '{print $1}' > "$RUNNER_TEMP/data.dbr.enc.sha256"
+          ls -la "$RUNNER_TEMP"/data.dbr*
+
+      - name: Upload the encrypted seed
+        uses: actions/upload-artifact@v4
+        with:
+          name: y700-data-seed-encrypted
+          path: |
+            ${{ runner.temp }}/data.dbr.enc
+            ${{ runner.temp }}/data.dbr.sha256
+            ${{ runner.temp }}/data.dbr.enc.sha256
+            ${{ runner.temp }}/seed-metadata.txt
+            ${{ runner.temp }}/os-image.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Y700 Data seed"
+            echo
+            echo "- gib: ${{ inputs.gib }}, skip_setup: ${{ inputs.skip_setup }}, account: ${{ inputs.account }}, auto_login: ${{ inputs.auto_login }}"
+            echo "- OS profile: ${{ inputs.os_profile }}, UniXNU ${{ inputs.uni_xnu_ref }}, device ${{ inputs.device_ref }}"
+            echo "- runner: ${{ inputs.runner }}"
+            echo
+            if [ -f "$RUNNER_TEMP/seed-metadata.txt" ]; then cat "$RUNNER_TEMP/seed-metadata.txt"; fi
+            echo
+            echo "The seed artifact is AES-256 encrypted with the Y700_SEED_PASSPHRASE secret and expires after one day."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the decrypted image and the seed from the runner
+        if: always()
+        run: |
+          RUNTIME=$(grep '^RUNTIME=' "$RUNNER_TEMP/os-image.txt" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+          rm -rf UniXNU/out/ipsw "$RUNNER_TEMP/account.json" "$RUNNER_TEMP/data.dbr.enc" 2>/dev/null || true
+          if [ -n "$RUNTIME" ]; then sudo rm -rf "$RUNTIME/data.dbr" 2>/dev/null || true; fi
+          true
