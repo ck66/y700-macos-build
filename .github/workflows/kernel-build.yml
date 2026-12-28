@@ -1,0 +1,176 @@
+name: y700 kernel build
+
+# Optional: builds the macOS 27.3 (26C5035r) 4 KiB arm64e XNU kernel.macho of the Lenovo Y700 Gen 2
+# (TB320FC / asphalt / SM8475) on a GitHub-hosted macOS runner, to check that the pinned UniXNU core and
+# UniXNU-asphalt kernel steps work on a runner. Only text logs and SHA-256 digests are uploaded: the
+# kernel.macho links Apple's kernelcache kexts and must not be published (project doc 11.7).
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label"
+        required: true
+        default: "macos-15"
+      xcode:
+        description: "Xcode version under /Applications/Xcode_<version>.app (empty = xcode-select default)"
+        required: false
+        default: ""
+      os_profile:
+        description: "OS profile directory under profiles/os"
+        required: true
+        default: "macos-27.3-26C5035r"
+      defconfig:
+        description: "Defconfig in the device repository"
+        required: true
+        default: "asphalt_macos_ufs_defconfig"
+      uni_xnu_ref:
+        description: "ck66/UniXNU commit"
+        required: true
+        default: "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
+      device_ref:
+        description: "ck66/UniXNU-asphalt commit"
+        required: true
+        default: "0ecf7e6953a3e8e4fe55dcae125c32e22b8d60d0"
+      free_space_gib:
+        description: "Delete extra Xcode applications and simulator runtimes when free space is below this many GiB (0 = never)"
+        required: true
+        default: "24"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: y700-kernel-build
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_IPSW_JOBS: "16"
+  OS_PROFILE: ${{ inputs.os_profile }}
+  DEFCONFIG: ${{ inputs.defconfig }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 300
+    steps:
+      - name: Check out the workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: workflow
+          persist-credentials: false
+
+      - name: Report the runner
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.memsize hw.ncpu
+          df -h / /System/Volumes/Data
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          xcodebuild -version || true
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          if [ -n "$XCODE_VERSION" ] && [ -d "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer" ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
+
+      - name: Free runner disk when space is short
+        env:
+          FREE_SPACE_GIB: ${{ inputs.free_space_gib }}
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          need=$(( FREE_SPACE_GIB ))
+          free=$(df -Pk /System/Volumes/Data | awk 'NR==2 {print int($4/1048576)}')
+          echo "free before: ${free} GiB (threshold ${need} GiB)"
+          if [ "$need" -gt 0 ] && [ "$free" -lt "$need" ]; then
+            keep="/Applications/Xcode_${XCODE_VERSION}.app"
+            [ -n "$XCODE_VERSION" ] || keep="/Applications/Xcode.app"
+            for app in /Applications/Xcode*.app; do
+              [ "$app" = "$keep" ] && continue
+              sudo rm -rf "$app" 2>/dev/null || true
+            done
+            sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          fi
+          df -h /System/Volumes/Data
+
+      - name: Check out UniXNU core (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU
+          ref: ${{ inputs.uni_xnu_ref }}
+          path: UniXNU
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Check out UniXNU-asphalt (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU-asphalt
+          ref: ${{ inputs.device_ref }}
+          path: device
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc unifdef bison flex cmake ninja
+          command -v unifdef mformat mcopy dtc cmake ninja
+
+      - name: Select the defconfig and fetch the sources
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os "$OS_PROFILE"
+          ./unixnu fetch --os "$OS_PROFILE"
+          ./unixnu status --json --os "$OS_PROFILE" > "$RUNNER_TEMP/status.json" || true
+          head -c 2000 "$RUNNER_TEMP/status.json" || true
+
+      - name: Build the kernel
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel --os "$OS_PROFILE"
+          KERNEL=$(find out/asphalt -name kernel.macho -type f | head -n 1)
+          echo "kernel: $KERNEL"
+          ls -la "$KERNEL"
+          shasum -a 256 "$KERNEL" | tee "$RUNNER_TEMP/kernel.sha256"
+          df -h /System/Volumes/Data
+
+      - name: Collect the text logs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/public-logs"
+          find UniXNU/out -name '*.log' -size -20M -type f -exec cp {} "$RUNNER_TEMP/public-logs/" \; 2>/dev/null || true
+          [ -f "$RUNNER_TEMP/kernel.sha256" ] && cp "$RUNNER_TEMP/kernel.sha256" "$RUNNER_TEMP/public-logs/" || true
+          [ -f "$RUNNER_TEMP/status.json" ] && cp "$RUNNER_TEMP/status.json" "$RUNNER_TEMP/public-logs/" || true
+          ls -la "$RUNNER_TEMP/public-logs" | head -40
+
+      - name: Upload the text logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: y700-kernel-logs
+          path: ${{ runner.temp }}/public-logs
+          retention-days: 3
+          if-no-files-found: warn
