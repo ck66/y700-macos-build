@@ -2,13 +2,19 @@ name: runner probe
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label"
+        type: string
+        required: true
+        default: "macos-26"
 
 permissions:
   contents: read
 
 jobs:
   probe:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     steps:
       - name: Report the runner
@@ -22,7 +28,7 @@ jobs:
           du -sh /Applications/Xcode*.app 2>/dev/null | sort -h || true
           du -sh /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData "$HOME/Library/Caches/Homebrew" /opt/homebrew 2>/dev/null | sort -h || true
           echo "== tools"
-          for t in aea compression_tool hdiutil ditto diskutil python3 xcodebuild clang git curl jq brew; do
+          for t in aea compression_tool hdiutil ditto diskutil python3 xcodebuild clang git curl jq brew openssl; do
             printf '%-18s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
           done
           python3 --version
@@ -30,5 +36,7 @@ jobs:
           ls -d /Applications/Xcode*.app 2>/dev/null || true
           echo "== aea help"
           aea --help 2>&1 | head -30 || true
+          echo "== openssl"
+          openssl version
           echo "== ipsw"
           command -v ipsw || echo "ipsw not installed"
