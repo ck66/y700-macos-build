@@ -58,9 +58,9 @@ on:
         required: true
         default: "32"
       runner:
-        description: "Runner label (macos-15 has been observed free; macos-26 queues on this account)"
+        description: "Runner label (macos-15-intel: Intel x86_64 macOS 15.8.3, 104 GiB free; macos-15 arm64 is capacity-constrained)"
         required: true
-        default: "macos-15"
+        default: "macos-15-intel"
 
 permissions:
   contents: read
