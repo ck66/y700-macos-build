@@ -116,14 +116,43 @@ jobs:
           path: device
           persist-credentials: false
 
-      - name: Install macOS tools (ipsw AEA key fetch, OpenSSL 3, zstd)
+      - name: Install the ipsw tool (AEA key fetch)
         run: |
           set -euo pipefail
-          brew install blacktop/tap/ipsw openssl@3 zstd
+          if ! command -v ipsw >/dev/null; then
+            brew install blacktop/tap/ipsw
+          fi
+          command -v ipsw
+          ipsw version || true
+
+      - name: Ensure OpenSSL 3 headers and library
+        run: |
+          set -euo pipefail
+          echo "openssl on PATH: $(command -v openssl || echo MISSING)"
+          openssl version || true
+          for prefix in /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl@3; do
+            if [ -f "$prefix/include/openssl/evp.h" ]; then
+              echo "openssl@3 headers present at $prefix"
+              echo "$prefix/bin" >> "$GITHUB_PATH"
+              exit 0
+            fi
+          done
+          echo "openssl@3 headers missing; installing openssl@3"
+          brew install openssl@3
           OPENSSL_PREFIX=$(brew --prefix openssl@3)
           echo "$OPENSSL_PREFIX/bin" >> "$GITHUB_PATH"
           "$OPENSSL_PREFIX/bin/openssl" version
-          command -v ipsw zstd
+
+      - name: Ensure zstd
+        run: |
+          set -euo pipefail
+          if command -v zstd >/dev/null; then
+            zstd --version
+          else
+            echo "zstd missing; installing zstd"
+            brew install zstd
+            zstd --version
+          fi
 
       - name: Extract and verify the raw root window images
         env:
