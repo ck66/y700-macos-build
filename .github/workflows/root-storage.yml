@@ -1,0 +1,307 @@
+name: y700 root storage
+
+# Builds the macOS 27.3 (26C5035r) root storage of the Lenovo Legion Y700 Gen 2 (TB320FC / asphalt / SM8475)
+# on a GitHub-hosted macOS runner:
+#   1. extracts and decrypts the OS / SystemOS / App window disk images from the target IPSW (AEA on macOS)
+#      and verifies each raw image against the OS profile [root] pins;
+#   2. signs the three windows with one owner RSA-3072 key (scripts/make-root-policies.py, VerifiedRoot host
+#      verifier built with Xcode) and assembles the VROOTB01 handoff bundle (544-byte signed headers only);
+#   3. builds the SHNGROOT userdata-root.img with the three windows and the three hash-table data objects
+#      (<window>.vroot, flags 3) the kernel reads itself;
+#   4. uploads the owner anchor, policy bundle and records, the encrypted owner private key, and (optional)
+#      the AES-256-CBC encrypted, zstd-compressed userdata image. The artifact expires after three days.
+# The owner private key and the userdata image are encrypted with the repository secret Y700_SEED_PASSPHRASE
+# and never stored in any repository. Only hashes and sizes are logged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "OS profile directory under profiles/os"
+        required: true
+        default: "macos-27.3-26C5035r"
+      uni_xnu_ref:
+        description: "ck66/UniXNU commit (pin of UniXNU-asphalt upstream.lock.json)"
+        required: true
+        default: "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
+      device_ref:
+        description: "ck66/UniXNU-asphalt commit"
+        required: true
+        default: "0ecf7e6953a3e8e4fe55dcae125c32e22b8d60d0"
+      upload_image:
+        description: "Also compress, encrypt and upload userdata-root.img (~13 GiB raw)"
+        type: boolean
+        default: true
+      free_space_gib:
+        description: "Delete simulator runtimes and Homebrew caches when free space is below this many GiB (0 = never; Xcode is kept)"
+        required: true
+        default: "120"
+      runner:
+        description: "Runner label (macos-15-intel: Intel x86_64 macOS 15.8.3, ~104 GiB free)"
+        required: true
+        default: "macos-15-intel"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: y700-root-storage
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_IPSW_JOBS: "16"
+  OS_PROFILE: ${{ inputs.os_profile }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  root-storage:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    steps:
+      - name: Check out the workflow repository
+        uses: actions/checkout@v4
+        with:
+          path: workflow
+          persist-credentials: false
+
+      - name: Report the runner
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.memsize hw.ncpu
+          df -h / /System/Volumes/Data "$RUNNER_TEMP"
+          xcode-select -p
+          xcodebuild -version || true
+          xcrun --sdk iphoneos --show-sdk-version || true
+          python3 --version
+          for t in aea compression_tool hdiutil diskutil python3 brew ipsw openssl zstd; do
+            printf '%-18s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
+
+      - name: Free runner disk when space is short (keep Xcode)
+        env:
+          FREE_SPACE_GIB: ${{ inputs.free_space_gib }}
+        run: |
+          set -euo pipefail
+          need=$(( FREE_SPACE_GIB ))
+          free=$(df -Pk /System/Volumes/Data | awk 'NR==2 {print int($4/1048576)}')
+          echo "free before: ${free} GiB (threshold ${need} GiB)"
+          if [ "$need" -gt 0 ] && [ "$free" -lt "$need" ]; then
+            # The policy step compiles the VerifiedRoot host verifier and cross-checks the arm64 object with
+            # xcrun clang and the iPhoneOS SDK, so the selected Xcode application is kept.
+            du -sh /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+            sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          fi
+          df -h /System/Volumes/Data
+
+      - name: Check out UniXNU core (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU
+          ref: ${{ inputs.uni_xnu_ref }}
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Check out UniXNU-asphalt (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU-asphalt
+          ref: ${{ inputs.device_ref }}
+          path: device
+          persist-credentials: false
+
+      - name: Install macOS tools (ipsw AEA key fetch, OpenSSL 3, zstd)
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw openssl@3 zstd
+          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          echo "$OPENSSL_PREFIX/bin" >> "$GITHUB_PATH"
+          "$OPENSSL_PREFIX/bin/openssl" version
+          command -v ipsw zstd
+
+      - name: Extract and verify the raw root window images
+        env:
+          DEVICE_REF: ${{ inputs.device_ref }}
+        run: |
+          set -euo pipefail
+          python3 workflow/scripts/prepare-root-images.py \
+            "$GITHUB_WORKSPACE/UniXNU" \
+            "$GITHUB_WORKSPACE/device" \
+            "$OS_PROFILE" \
+            "$RUNNER_TEMP/root-images.json"
+          cat "$RUNNER_TEMP/root-images.json"
+          df -h /System/Volumes/Data
+
+      - name: Drop the encrypted and compressed IPSW archives (raw images are verified)
+        run: |
+          set -euo pipefail
+          CACHE="$GITHUB_WORKSPACE/UniXNU/out/ipsw"
+          find "$CACHE" -maxdepth 2 -type f \( -name '*.aea' -o -name '*.aea.json' -o -name '141-*.dmg' -o -name '141-*.dmg.json' \) -delete
+          ls -la "$CACHE"/* 2>/dev/null | head -30 || true
+          df -h /System/Volumes/Data
+
+      - name: Sign the root windows and build the VROOTB01 policy bundle
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 - <<'PY'
+          import hashlib, json, os, struct, subprocess, sys
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          info = json.loads((temp / 'root-images.json').read_text())
+          names = [name for name in ('OS', 'SystemOS', 'App') if name in info]
+          if not names:
+              raise SystemExit('no root window image was extracted')
+          output = temp / 'root-policies'
+          cmd = [sys.executable, 'scripts/make-root-policies.py', '--tree', '.', '--output', str(output)]
+          for name in names:
+              window = info[name]
+              cmd += ['--window', f"{name}={window['path']}:{window['volume_uuid']}"]
+          print('+', ' '.join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          manifests = [(output / name / 'manifest.header.bin').read_bytes() for name in names]
+          keys = {(output / name / 'trusted-key.bin').read_bytes() for name in names}
+          if len(keys) != 1:
+              raise SystemExit('the windows were not signed by one owner key')
+          key = keys.pop()
+          if len(key) != 395 or key[:8] != b'VROOTKEY':
+              raise SystemExit('unexpected owner anchor format')
+          for name, data in zip(names, manifests):
+              if len(data) != 544:
+                  raise SystemExit(f'{name}: unexpected signed header length {len(data)}')
+          cursor = 32 + 16 * len(manifests)
+          table = bytearray()
+          for data in manifests:
+              table += struct.pack('<QQ', cursor, len(data))
+              cursor += len(data)
+          bundle = struct.pack('<8sQQQ', b'VROOTB01', 1, len(manifests), cursor) + table + b''.join(manifests)
+          artifacts = temp / 'root-artifacts'
+          artifacts.mkdir(exist_ok=True)
+          (artifacts / 'root-policies.bin').write_bytes(bundle)
+          (artifacts / 'trusted-key.bin').write_bytes(key)
+          for name in names:
+              destination = artifacts / name
+              destination.mkdir(exist_ok=True)
+              for entry in ('manifest.header.bin', 'trusted-key.bin', 'verification.json'):
+                  (destination / entry).write_bytes((output / name / entry).read_bytes())
+          print(json.dumps({'windows': names, 'bundle_bytes': len(bundle), 'bundle_sha256': hashlib.sha256(bundle).hexdigest(),
+                            'trusted_key_sha256': hashlib.sha256(key).hexdigest()}, indent=2))
+          PY
+          cp -f build/verified-root-host/keys/owner-public.pem "$RUNNER_TEMP/root-artifacts/owner-public.pem"
+          ls -la "$RUNNER_TEMP/root-artifacts" "$RUNNER_TEMP/root-artifacts"/*/
+
+      - name: Build the userdata image with the policy hash-table objects
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu build userdata --os "$OS_PROFILE" \
+            --object "OS.vroot=build/verified-root-OS/hashes.bin" \
+            --object "SystemOS.vroot=build/verified-root-SystemOS/hashes.bin" \
+            --object "App.vroot=build/verified-root-App/hashes.bin"
+          WORK="out/asphalt/$OS_PROFILE/asphalt_macos_ufs/userdata"
+          cp -f "$WORK/userdata-root.json" "$RUNNER_TEMP/root-artifacts/userdata-root.json"
+          cat "$WORK/userdata-root.json"
+          ls -la "$WORK"
+          df -h /System/Volumes/Data
+
+      - name: Record the build metadata and hashes
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+          DEVICE_REF: ${{ inputs.device_ref }}
+          UNI_XNU_REF: ${{ inputs.uni_xnu_ref }}
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 - <<'PY'
+          import hashlib, json, os, platform, subprocess
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          artifacts = temp / 'root-artifacts'
+          info = json.loads((temp / 'root-images.json').read_text())
+          report = json.loads((artifacts / 'userdata-root.json').read_text())
+          meta = {
+              'os_profile': os.environ['OS_PROFILE'],
+              'uni_xnu_ref': os.environ['UNI_XNU_REF'],
+              'device_ref': os.environ['DEVICE_REF'],
+              'runner': os.environ.get('RUNNER_OS', platform.system()),
+              'root_images': info,
+              'userdata': report,
+              'root_policies_sha256': hashlib.sha256((artifacts / 'root-policies.bin').read_bytes()).hexdigest(),
+              'trusted_key_sha256': hashlib.sha256((artifacts / 'trusted-key.bin').read_bytes()).hexdigest(),
+              'hardware_tested': False,
+          }
+          (artifacts / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
+          for name in ('root-policies.bin', 'trusted-key.bin', 'owner-public.pem', 'userdata-root.json', 'metadata.json'):
+              path = artifacts / name
+              (artifacts / (name + '.sha256')).write_text(hashlib.sha256(path.read_bytes()).hexdigest() + '\n')
+          print(json.dumps({k: meta[k] for k in ('root_policies_sha256', 'trusted_key_sha256', 'os_profile')}, indent=2))
+          PY
+
+      - name: Encrypt the owner key and optionally the userdata image
+        env:
+          SEED_PASSPHRASE: ${{ secrets.Y700_SEED_PASSPHRASE }}
+          UPLOAD_IMAGE: ${{ inputs.upload_image }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SEED_PASSPHRASE" ]; then
+            echo "::error::set the Y700_SEED_PASSPHRASE repository secret"
+            exit 1
+          fi
+          A="$RUNNER_TEMP/root-artifacts"
+          openssl enc -aes-256-cbc -md sha256 -salt -pass env:SEED_PASSPHRASE \
+            -in UniXNU/build/verified-root-host/keys/owner.pem -out "$A/owner-key.enc"
+          shasum -a 256 "$A/owner-key.enc" | awk '{print $1}' > "$A/owner-key.enc.sha256"
+          rm -f UniXNU/build/verified-root-host/keys/owner.pem
+          if [ "$UPLOAD_IMAGE" = true ]; then
+            IMG="UniXNU/out/asphalt/$OS_PROFILE/asphalt_macos_ufs/userdata/userdata-root.img"
+            test -f "$IMG"
+            echo "compressing $IMG"
+            zstd -T0 -3 --sparse -q -f "$IMG" -o "$RUNNER_TEMP/userdata-root.img.zst"
+            ls -la "$RUNNER_TEMP/userdata-root.img.zst"
+            openssl enc -aes-256-cbc -md sha256 -salt -pass env:SEED_PASSPHRASE \
+              -in "$RUNNER_TEMP/userdata-root.img.zst" -out "$A/userdata-root.img.zst.enc"
+            rm -f "$RUNNER_TEMP/userdata-root.img.zst"
+            shasum -a 256 "$A/userdata-root.img.zst.enc" | awk '{print $1}' > "$A/userdata-root.img.zst.enc.sha256"
+            ls -la "$A/userdata-root.img.zst.enc"
+          fi
+          ls -la "$A"
+
+      - name: Upload the encrypted root storage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: y700-root-storage-encrypted
+          path: ${{ runner.temp }}/root-artifacts/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Y700 root storage"
+            echo
+            echo "- OS profile: ${{ inputs.os_profile }}, UniXNU ${{ inputs.uni_xnu_ref }}, device ${{ inputs.device_ref }}"
+            echo "- runner: ${{ inputs.runner }}, upload_image: ${{ inputs.upload_image }}"
+            echo
+            for f in root-policies.bin.sha256 trusted-key.bin.sha256 userdata-root.img.zst.enc.sha256; do
+              if [ -f "$RUNNER_TEMP/root-artifacts/$f" ]; then echo "- $f: $(cat "$RUNNER_TEMP/root-artifacts/$f")"; fi
+            done
+            echo
+            echo "The owner private key and the userdata image are AES-256 encrypted with the Y700_SEED_PASSPHRASE secret."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove decrypted images and the userdata image from the runner
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/root-artifacts" "$RUNNER_TEMP/root-policies" "$RUNNER_TEMP/userdata-root.img.zst" 2>/dev/null || true
+          rm -rf UniXNU/out/ipsw 2>/dev/null || true
+          rm -f UniXNU/out/asphalt/*/*/userdata/userdata-root.img 2>/dev/null || true
+          true
