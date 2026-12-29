@@ -100,12 +100,13 @@ jobs:
           fi
           df -h /System/Volumes/Data
 
-      - name: Check out UniXNU core (pinned)
+      - name: Check out UniXNU core (pinned, with kits/VerifiedRoot submodule)
         uses: actions/checkout@v4
         with:
           repository: ck66/UniXNU
           ref: ${{ inputs.uni_xnu_ref }}
           path: UniXNU
+          submodules: recursive
           persist-credentials: false
 
       - name: Check out UniXNU-asphalt (pinned)
@@ -231,7 +232,7 @@ jobs:
         run: |
           set -euo pipefail
           cd UniXNU
-          ./unixnu build userdata --os "$OS_PROFILE" \
+          ./unixnu build userdata -D "$GITHUB_WORKSPACE/device" --os "$OS_PROFILE" \
             --object "OS.vroot=build/verified-root-OS/hashes.bin" \
             --object "SystemOS.vroot=build/verified-root-SystemOS/hashes.bin" \
             --object "App.vroot=build/verified-root-App/hashes.bin"
