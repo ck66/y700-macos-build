@@ -1,0 +1,80 @@
+name: y700 boot shim addon
+
+# Builds the owner apfs_boot_util addon (NGPUADD2) for the Lenovo Legion Y700 Gen 2
+# macOS 27.3 bring-up: scripts/macos-boot-shims/apfs_boot_util.c compiled for arm64e,
+# ad-hoc signed, packed under bootshim/ in the addon. The kernel shows it over the
+# system apfs_boot_util when booted with apfs-boot-shim=1.
+
+on:
+  workflow_dispatch:
+    inputs:
+      uni_xnu_ref:
+        description: "ck66/UniXNU commit"
+        required: true
+        default: "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
+      runner:
+        description: "Runner label"
+        required: true
+        default: "macos-15-intel"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bootshim:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out UniXNU core (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU
+          ref: ${{ inputs.uni_xnu_ref }}
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Report the toolchain
+        run: |
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk macosx clang --version | head -n 1
+          codesign --version || true
+          python3 --version
+
+      - name: Build the owner apfs_boot_util addon
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util, json, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("runtime", "scripts/build-boot-runtime.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          work = Path("build/boot-shim").resolve()
+          work.mkdir(parents=True, exist_ok=True)
+          addon = mod.build_boot_shims(work)
+          exe = work / "boot-shims/bootshim/apfs_boot_util"
+          cdhash = mod.bundle_cdhash(exe)
+          report = {"addon": str(addon), "bytes": addon.stat().st_size, "cdhash": cdhash,
+                    "exe_sha256": __import__("hashlib").sha256(exe.read_bytes()).hexdigest(),
+                    "addon_sha256": __import__("hashlib").sha256(addon.read_bytes()).hexdigest()}
+          print(json.dumps(report, indent=2))
+          (work / "cdhash.txt").write_text(cdhash + "\n")
+          PY
+          cat build/boot-shim/cdhash.txt
+          ls -la build/boot-shim build/boot-shim/boot-shims/bootshim
+
+      - name: Upload the boot shim addon
+        uses: actions/upload-artifact@v4
+        with:
+          name: y700-boot-shim
+          path: |
+            UniXNU/build/boot-shim/boot-shims.bin
+            UniXNU/build/boot-shim/cdhash.txt
+          retention-days: 3
+          if-no-files-found: error
