@@ -1,0 +1,54 @@
+name: y700 absentd stand-in
+
+# Builds the macOS "absent daemon" stand-in (ck66/UniXNU scripts/absent-service/absentd.c) on a macOS runner:
+# arm64e, ad-hoc signed with 4 KiB page hashes, identifier org.unixnu.absentd. The kernel runs this program in
+# place of daemons on its deny-exec list (/usr/libexec/mobileactivationd, /usr/libexec/cryptexd, ...) when the
+# file exists at /private/var/ngpu/bin/unixnu-absentd (Data addon). Artifact: unixnu-absentd (bin/ + report.json).
+
+on:
+  workflow_dispatch:
+    inputs:
+      uni_xnu_ref:
+        description: "ck66/UniXNU commit"
+        required: true
+        default: "f383c9fad229bee0e9b2161fd05c6eaf78bc858e"
+      runner:
+        description: "Runner label"
+        required: true
+        default: "macos-15-intel"
+
+permissions:
+  contents: read
+
+jobs:
+  absentd:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Runner info
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Checkout UniXNU (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ck66/UniXNU
+          ref: ${{ inputs.uni_xnu_ref }}
+          path: UniXNU
+
+      - name: Build unixnu-absentd
+        run: |
+          set -euo pipefail
+          python3 UniXNU/scripts/absent-service/build.py "$RUNNER_TEMP/absent" macos27
+          cat "$RUNNER_TEMP/absent/report.json"
+          ls -la "$RUNNER_TEMP/absent/bin"
+          file "$RUNNER_TEMP/absent/bin/unixnu-absentd" || true
+          codesign --display --verbose=4 "$RUNNER_TEMP/absent/bin/unixnu-absentd" || true
+
+      - name: Upload stand-in
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-absentd
+          path: ${{ runner.temp }}/absent
+          retention-days: 7
